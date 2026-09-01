@@ -5,7 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use futures::stream::TryStreamExt;
-use netlink_packet_route::address::{AddressAttribute, AddressScope};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressScope};
 use netlink_packet_route::link::{
     BridgeStpState, InfoBridge, InfoBridgePort, InfoData, InfoKind, InfoPortData, InfoPortKind,
     InfoVlan, LinkAttribute, LinkInfo, LinkMessage, State,
@@ -35,6 +35,13 @@ const RTNLGRP_IPV4_IFADDR: u32 = 5;
 
 /// `metric` is IFA_RT_PRIORITY -- the field the system `ip -j` may not emit but
 /// pbridge tags its proxy addresses with; netlink always carries it.
+///
+/// `temporary` is IFA_F_SECONDARY, which the kernel also spells IFA_F_TEMPORARY
+/// because they are the same bit; `ip` prints it as "secondary" on v4 and
+/// "temporary" on v6, and only the v6 reading is reported here. A privacy
+/// address rotates every few hours, so it is a poor thing to name in a config
+/// and a poor thing to fill a picker with -- there are usually several at once,
+/// with a deprecated one still hanging around beside the live one.
 #[derive(Serialize)]
 pub struct AddrRow {
     pub ifname: String,
@@ -44,6 +51,7 @@ pub struct AddrRow {
     pub scope: String,
     pub metric: u32,
     pub noprefixroute: bool,
+    pub temporary: bool,
 }
 
 #[derive(Serialize)]
@@ -489,7 +497,11 @@ impl Net {
             .to_string();
             let mut local: Option<IpAddr> = None;
             let mut rt = 0u32;
-            let mut npr = false;
+            // Seeded from the header's first-byte flags so a message without the
+            // IFA_FLAGS attribute still reports the bits that fit there (the
+            // temporary/secondary bit is one of them); IFA_FLAGS replaces it when
+            // present, since it is the same set widened to 32 bits.
+            let mut flags = AddressFlags::from_bits_retain(m.header.flags.bits() as u32);
             for a in &m.attributes {
                 match a {
                     AddressAttribute::Local(x) => local = Some(*x),
@@ -499,13 +511,15 @@ impl Net {
                         }
                     }
                     AddressAttribute::RoutePriority(p) => rt = *p,
-                    AddressAttribute::Flags(f) => {
-                        use netlink_packet_route::address::AddressFlags;
-                        npr = f.contains(AddressFlags::Noprefixroute);
-                    }
+                    AddressAttribute::Flags(f) => flags = *f,
                     _ => {}
                 }
             }
+            let npr = flags.contains(AddressFlags::Noprefixroute);
+            // v6 only: the same bit is an ordinary secondary address on v4, which
+            // is a real address of the host's and must not be reported as one to
+            // skip over.
+            let temporary = family == 6 && flags.contains(AddressFlags::Secondary);
             if let Some(want) = metric {
                 if rt != want {
                     continue;
@@ -523,6 +537,7 @@ impl Net {
                 scope,
                 metric: rt,
                 noprefixroute: npr,
+                temporary,
             });
         }
         Ok(out)
