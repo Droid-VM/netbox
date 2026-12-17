@@ -584,10 +584,10 @@ impl Net {
                 continue;
             }
             let idx = m.header.index;
-            if *is_bridge.get(&idx).unwrap_or(&false) {
+            let ifname = names.get(&idx).cloned().unwrap_or_default();
+            if *is_bridge.get(&idx).unwrap_or(&false) && !ifname.starts_with("ap_br_") {
                 continue;
             }
-            let ifname = names.get(&idx).cloned().unwrap_or_default();
             if !prefixes.iter().any(|p| ifname.starts_with(p.as_str())) {
                 continue;
             }
